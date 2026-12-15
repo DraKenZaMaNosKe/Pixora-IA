@@ -20,6 +20,11 @@ import 'ad_service.dart';
 ///  - **Routed through [AdService.adsDisabledForUser]** → subscribers, Free
 ///    Hour and debug builds never see it.
 ///  - Respects the App Open ad's ~4h expiry ([_adTtl]).
+///  - **Requests only when it can be shown** (2026-12-15): the ad is loaded
+///    when the app goes to the background ([prepareForResume]), not on every
+///    cold start and not right after a show. Before this, every launch spent
+///    a request on an ad that could only appear on a later return, so most
+///    requests never became impressions (AdMob: 30 requests, 7 shown/week).
 ///
 /// Currently loads the Google TEST App Open unit (zero self-click risk). Swap
 /// [_prodAppOpenId] for the real AdMob unit once created, and it activates for
@@ -57,6 +62,17 @@ class AppOpenAdService {
       final prefs = await SharedPreferences.getInstance();
       _firstLaunchDone = prefs.getBool(_kFirstLaunchDone) ?? false;
     } catch (_) {}
+  }
+
+  /// Call when the app goes to the background (AppLifecycleState.paused).
+  /// Fetches the ad that [showIfAvailable] may show on the next return, so a
+  /// request is only made when a return can actually display it.
+  void prepareForResume() {
+    if (!_initialized || !_firstLaunchDone) return; // first resume never shows
+    if (_ad != null && _isExpired) {
+      _ad!.dispose();
+      _ad = null;
+    }
     _loadAd();
   }
 
@@ -98,14 +114,14 @@ class AppOpenAdService {
       return;
     }
 
-    // Skip the very first launch — mark it and prime one for next time.
+    // Skip the very first launch — mark it; the next background transition
+    // loads one through [prepareForResume].
     if (!_firstLaunchDone) {
       _firstLaunchDone = true;
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setBool(_kFirstLaunchDone, true);
       } catch (_) {}
-      _loadAd();
       return;
     }
 
@@ -115,11 +131,11 @@ class AppOpenAdService {
       return;
     }
 
-    // Nothing ready (or stale) → drop it and load a fresh one for next time.
+    // Nothing ready (or stale) → drop it. The next background transition
+    // loads a fresh one through [prepareForResume].
     if (_ad == null || _isExpired) {
       _ad?.dispose();
       _ad = null;
-      _loadAd();
       return;
     }
 
@@ -130,14 +146,12 @@ class AppOpenAdService {
         _lastShown = DateTime.now();
         ad.dispose();
         _ad = null;
-        _loadAd(); // preload the next one
       },
       onAdFailedToShowFullScreenContent: (ad, error) {
         _isShowing = false;
         debugPrint('[AppOpenAd] show failed: $error');
         ad.dispose();
         _ad = null;
-        _loadAd();
       },
     );
     _ad!.show();

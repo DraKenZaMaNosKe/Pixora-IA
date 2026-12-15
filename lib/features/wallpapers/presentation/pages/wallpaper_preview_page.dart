@@ -72,6 +72,9 @@ class _WallpaperPreviewPageState extends ConsumerState<WallpaperPreviewPage>
   void initState() {
     super.initState();
     WallpaperStatsService.instance.trackView(widget.wallpaper.id);
+    // Load the apply interstitial now, while the user looks at the preview,
+    // and only if their next apply will show one (see AdService).
+    AdService.instance.prepareInterstitial();
     _holoShine = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 5000),

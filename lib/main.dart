@@ -264,6 +264,10 @@ class _PixoraAppState extends State<PixoraApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.detached) {
       WallpaperStatsService.instance.dispose();
     }
+    if (state == AppLifecycleState.paused) {
+      // Fetch the App Open ad only now, when a return can actually show it.
+      AppOpenAdService.instance.prepareForResume();
+    }
     if (state == AppLifecycleState.resumed) {
       // App Open ad on return to foreground (skips first launch, freq-capped,
       // never stacks on our interstitial, subscribers/Free Hour/debug exempt).

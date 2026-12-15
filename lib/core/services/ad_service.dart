@@ -93,7 +93,7 @@ class AdService {
   ///   4. Build appbundle + subir a Play Console
   ///
   /// El flag se lee en showInterstitialAd() Y en initialize() — cuando está
-  /// TRUE no se inicializa MobileAds SDK ni se hace loadInterstitialAd(),
+  /// TRUE no se inicializa MobileAds SDK ni se carga ningún intersticial,
   /// quedando AdMob completamente dormant del lado del cliente.
   ///
   /// History: v1.7.2 tuvo el bug opuesto (true left over) que costó revenue
@@ -125,6 +125,32 @@ class AdService {
   bool _isAdLoaded = false;
   bool _isAdLoading = false;
 
+  /// When the current interstitial finished loading. Google treats a loaded
+  /// interstitial as expired after one hour; showing a stale one is wasted
+  /// (it rarely renders and never earns), so [_hasFreshAd] drops it at
+  /// [_interstitialTtl] — a few minutes early, to stay on the safe side.
+  DateTime? _loadedAt;
+  static const Duration _interstitialTtl = Duration(minutes: 55);
+
+  /// Failed loads retry with a growing delay (10 s, 20 s, 40 s) and then stop
+  /// until the next [prepareInterstitial] call. Before 2026-12-15 a failure
+  /// retried every 10 s forever, spending requests while offline.
+  int _failedLoads = 0;
+  static const int _maxLoadRetries = 3;
+  static const Duration _retryBaseDelay = Duration(seconds: 10);
+
+  /// True once [initialize] has applied the request configuration (test
+  /// devices + content rating) and started the SDK. No interstitial is
+  /// requested before that, so a request never goes out without the
+  /// test-device protection.
+  bool _sdkReady = false;
+
+  bool get _hasFreshAd =>
+      _interstitialAd != null &&
+      _isAdLoaded &&
+      _loadedAt != null &&
+      DateTime.now().difference(_loadedAt!) < _interstitialTtl;
+
   /// Watchdog for broken ad creatives. AdMob legitimate countdowns max out
   /// around 30s before the X is tappable; if we hit 3 minutes with no
   /// dismiss/fail callback, the creative is broken and the user is stuck.
@@ -153,7 +179,7 @@ class AdService {
   bool _lastActionShowedAd = false;
   bool get lastActionShowedAd => _lastActionShowedAd;
 
-  bool get isAdLoaded => _isAdLoaded;
+  bool get isAdLoaded => _hasFreshAd;
 
   /// Whether the NEXT action will be ad-free. Drives the "SIN AD"/"CON AD"
   /// badge and the diamonds line, so it has to answer the same question
@@ -225,16 +251,38 @@ class AdService {
       ),
     );
     await MobileAds.instance.initialize();
-    loadInterstitialAd();
+    _sdkReady = true;
+    // No interstitial preload here (2026-12-15). Loading one at every launch
+    // spent a request on users who never apply anything, and on the welcome
+    // grace / alternating-skip actions that never show it. The preview pages
+    // call [prepareInterstitial], and every skipped action prepares the next.
   }
 
-  /// Pre-load an interstitial ad so it's ready when needed.
-  void loadInterstitialAd() {
+  /// Load an interstitial only if the NEXT action will actually show one
+  /// (same gates as [isNextActionFree]), so a request turns into an
+  /// impression instead of expiring unused. Safe to call often: it no-ops
+  /// while an ad is loading or a fresh one is ready. Call it when the user
+  /// opens a screen whose main action goes through [showInterstitialAd].
+  void prepareInterstitial() {
+    if (!_sdkReady || isNextActionFree) return;
+    _dropStaleAd();
+    _loadInterstitialAd();
+  }
+
+  /// Disposes a loaded interstitial that is past [_interstitialTtl].
+  void _dropStaleAd() {
+    if (_interstitialAd == null || _hasFreshAd) return;
+    _interstitialAd!.dispose();
+    _interstitialAd = null;
+    _isAdLoaded = false;
+    _loadedAt = null;
+  }
+
+  void _loadInterstitialAd() {
     // Defense in depth: si ads están desactivados, NO cargar. Importante
-    // porque el callback Future.delayed(10s, () => loadInterstitialAd())
-    // del onAdFailedToLoad puede ejecutarse después de que toggleamos el
-    // _debugDisableAds (futuro: settings) — sin este guard, se queda en
-    // un loop de retry con SDK no disponible.
+    // porque el reintento con Future.delayed del onAdFailedToLoad puede
+    // ejecutarse después de que toggleamos el _debugDisableAds (futuro:
+    // settings) — sin este guard, reintentaría con SDK no disponible.
     if (_debugDisableAds) return;
     if (_isAdLoading || _isAdLoaded) return;
     _isAdLoading = true;
@@ -246,14 +294,23 @@ class AdService {
           _interstitialAd = ad;
           _isAdLoaded = true;
           _isAdLoading = false;
+          _loadedAt = DateTime.now();
+          _failedLoads = 0;
           debugPrint('[Pixora] Interstitial ad loaded');
         },
         onAdFailedToLoad: (error) {
           _isAdLoaded = false;
           _isAdLoading = false;
+          _failedLoads++;
           debugPrint('[Pixora] Interstitial ad failed: ${error.message}');
+          if (_failedLoads > _maxLoadRetries) {
+            _failedLoads = 0; // next prepareInterstitial() starts fresh
+            return;
+          }
           Future.delayed(
-              const Duration(seconds: 10), () => loadInterstitialAd());
+            _retryBaseDelay * (1 << (_failedLoads - 1)),
+            prepareInterstitial,
+          );
         },
       ),
     );
@@ -326,6 +383,7 @@ class AdService {
         metadata: {'reason': 'welcome_grace'},
       );
       onAdDismissed();
+      prepareInterstitial(); // grace is spent: the next action shows one
       return;
     }
 
@@ -371,21 +429,24 @@ class AdService {
         metadata: {'reason': 'alternating_skip', 'count': _actionCount},
       );
       onAdDismissed();
+      prepareInterstitial(); // the next action shows one: have it ready
       return;
     }
 
-    // ─── Ad not preloaded → skip ─────────────────────────────────────────────
-    if (_interstitialAd == null || !_isAdLoaded) {
+    // ─── Ad not preloaded (or expired) → skip ────────────────────────────────
+    // The next action is an alternating skip, which prepares the one after.
+    if (!_hasFreshAd) {
+      final expired = _interstitialAd != null;
+      _dropStaleAd();
       _lastActionShowedAd = false;
       _logAd(
         adKind: 'interstitial',
         placement: placement,
         wallpaperId: wallpaperId,
         shown: false,
-        metadata: {'reason': 'not_loaded'},
+        metadata: {'reason': expired ? 'expired' : 'not_loaded'},
       );
       onAdDismissed();
-      loadInterstitialAd();
       return;
     }
 
@@ -430,7 +491,7 @@ class AdService {
         ad.dispose();
         _interstitialAd = null;
         _isAdLoaded = false;
-        loadInterstitialAd();
+        _loadedAt = null; // next action is an alternating skip, which reloads
         // Log SHOWN: this is the revenue event.
         _logAd(
           adKind: 'interstitial',
@@ -449,7 +510,7 @@ class AdService {
         ad.dispose();
         _interstitialAd = null;
         _isAdLoaded = false;
-        loadInterstitialAd();
+        _loadedAt = null; // next action is an alternating skip, which reloads
         _logAd(
           adKind: 'interstitial',
           placement: placement,
@@ -483,7 +544,7 @@ class AdService {
       _interstitialAd?.dispose();
       _interstitialAd = null;
       _isAdLoaded = false;
-      loadInterstitialAd();
+      _loadedAt = null;
       _logAd(
         adKind: 'interstitial',
         placement: placement,

@@ -74,6 +74,9 @@ class _LiveWallpaperPreviewPageState extends State<LiveWallpaperPreviewPage> {
     // y los likes nunca se sincronizaban entre las dos vistas.
     _statsId = widget.wallpaper.id;
     WallpaperStatsService.instance.trackView(_statsId);
+    // Load the apply interstitial now, while the user looks at the preview,
+    // and only if their next apply will show one (see AdService).
+    AdService.instance.prepareInterstitial();
     _isLiked = WallpaperStatsService.instance.hasLiked(_statsId);
     final initial = WallpaperStatsService.instance.getStats(_statsId);
     _likeCount = initial['likes'] ?? 0;

@@ -9,16 +9,22 @@ import '../../../../core/services/native_ad_service.dart';
 /// "premium placement" rather than blending into product cards (which would
 /// risk accidental taps + ad policy violations).
 ///
-/// Lifecycle: loads its own [NativeAd] on init, disposes on unmount. While
-/// loading, shows a subtle gold shimmer in the card frame so the slot doesn't
-/// jump in size when the ad resolves.
+/// Lifecycle: on init, reuses the ad parked for [slotKey] if there is one,
+/// otherwise loads its own [NativeAd]. On unmount, a loaded ad is parked in
+/// [NativeAdService] for the same slot; an ad still loading is disposed.
+/// While loading, shows a subtle gold shimmer in the card frame so the slot
+/// doesn't jump in size when the ad resolves.
 class NativeAdCard extends StatefulWidget {
   const NativeAdCard({
     super.key,
+    this.slotKey,
     this.height = 260.0,
     this.width = 280.0,
   });
 
+  /// Stable id of the carousel slot (row + position). When given, the loaded
+  /// ad survives the card scrolling off screen and back. Null = no reuse.
+  final String? slotKey;
   final double height;
   final double width;
 
@@ -28,12 +34,22 @@ class NativeAdCard extends StatefulWidget {
 
 class _NativeAdCardState extends State<NativeAdCard> {
   NativeAd? _ad;
+  DateTime? _loadedAt;
   bool _loaded = false;
   bool _failed = false;
 
   @override
   void initState() {
     super.initState();
+    final slotKey = widget.slotKey;
+    final parked =
+        slotKey == null ? null : NativeAdService.instance.takeParked(slotKey);
+    if (parked != null) {
+      _ad = parked.ad;
+      _loadedAt = parked.loadedAt;
+      _loaded = true;
+      return;
+    }
     _loadAd();
   }
 
@@ -45,10 +61,15 @@ class _NativeAdCardState extends State<NativeAdCard> {
     }
     final ad = NativeAdService.instance.buildAd(
       onLoaded: () {
-        if (mounted) setState(() => _loaded = true);
+        if (!mounted) return;
+        setState(() {
+          _loaded = true;
+          _loadedAt = DateTime.now();
+        });
       },
       onFailed: (error) {
         debugPrint('[NativeAdCard] load failed: ${error.message}');
+        _ad = null; // NativeAdService already disposed it
         if (mounted) setState(() => _failed = true);
       },
     );
@@ -58,7 +79,14 @@ class _NativeAdCardState extends State<NativeAdCard> {
 
   @override
   void dispose() {
-    _ad?.dispose();
+    final ad = _ad;
+    final slotKey = widget.slotKey;
+    final loadedAt = _loadedAt;
+    if (ad != null && _loaded && slotKey != null && loadedAt != null) {
+      NativeAdService.instance.park(slotKey, ad, loadedAt);
+    } else {
+      ad?.dispose();
+    }
     _ad = null;
     super.dispose();
   }

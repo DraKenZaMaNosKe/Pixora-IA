@@ -150,7 +150,10 @@ class _WallpaperCarouselRowState extends State<WallpaperCarouselRow>
                       final isAd = (index + 1) % stride == 0;
                       final Widget child;
                       if (isAd) {
-                        child = NativeAdCard(height: widget.cardHeight);
+                        child = NativeAdCard(
+                          slotKey: '${widget.title}#$index',
+                          height: widget.cardHeight,
+                        );
                       } else {
                         final wpIdx = index - (index ~/ stride);
                         if (wpIdx >= widget.items.length) {

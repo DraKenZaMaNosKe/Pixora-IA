@@ -9,10 +9,15 @@ import 'ad_service.dart';
 ///   - Each ad owned by the widget that displays it (disposed on widget unmount)
 ///   - No full-screen takeover, no watchdog, no interstitial state machine
 ///
-/// We don't preload a pool — each [NativeAdCard] requests a fresh ad on mount
-/// and disposes it on unmount. AdMob is fast enough that the small loading
-/// shimmer is barely visible, and managing a pool with concurrent slots would
-/// double the complexity for marginal latency gain.
+/// No preloading: a [NativeAdCard] requests an ad the first time its slot is
+/// built. When the slot scrolls off screen, a loaded ad is parked here
+/// ([park]) under the slot's key and handed back when the slot is built
+/// again ([takeParked]), instead of being disposed and requested anew.
+/// Before 2026-12-15 every scroll back and forth spent a new request; the
+/// carousel's small cacheExtent unmounts ad cards often.
+///
+/// An ad is only ever owned by one card at a time: [takeParked] removes it
+/// from the map, so the same ad can never be in two AdWidgets at once.
 ///
 /// Sub bypass + debug disable both honored by checking [AdService] flags at
 /// request time.
@@ -45,8 +50,63 @@ class NativeAdService {
   /// Mirror of AdService's gating — keep them in sync.
   bool get isDisabled => AdService.adsDisabledForUser;
 
+  /// Loaded ads whose slot is off screen, by slot key, oldest parked first.
+  final Map<String, ({NativeAd ad, DateTime loadedAt})> _parked = {};
+
+  /// Few on purpose: each parked ad keeps a native view in memory, and the
+  /// carousel already had OOM trouble on mid-range Samsungs.
+  static const int _maxParked = 4;
+
+  /// Google stops counting a loaded ad's impression after one hour; drop it
+  /// a few minutes early and request a new one instead.
+  static const Duration _parkedTtl = Duration(minutes: 55);
+
+  bool _isFresh(DateTime loadedAt) =>
+      DateTime.now().difference(loadedAt) < _parkedTtl;
+
+  /// Takes the parked ad for [slotKey] if a fresh one exists. The caller then
+  /// owns it: it must [park] it again or dispose it.
+  ({NativeAd ad, DateTime loadedAt})? takeParked(String slotKey) {
+    final parked = _parked.remove(slotKey);
+    if (parked == null) return null;
+    if (isDisabled || !_isFresh(parked.loadedAt)) {
+      parked.ad.dispose();
+      if (isDisabled) _disposeAllParked();
+      return null;
+    }
+    return parked;
+  }
+
+  /// Keeps a loaded [ad] for [slotKey] so the slot can reuse it. Disposes it
+  /// instead when ads are disabled or it is past its TTL, and evicts the
+  /// oldest parked ads beyond [_maxParked].
+  void park(String slotKey, NativeAd ad, DateTime loadedAt) {
+    if (isDisabled) {
+      ad.dispose();
+      _disposeAllParked();
+      return;
+    }
+    if (!_isFresh(loadedAt)) {
+      ad.dispose();
+      return;
+    }
+    _parked.remove(slotKey)?.ad.dispose();
+    _parked[slotKey] = (ad: ad, loadedAt: loadedAt);
+    while (_parked.length > _maxParked) {
+      _parked.remove(_parked.keys.first)!.ad.dispose();
+    }
+  }
+
+  void _disposeAllParked() {
+    for (final parked in _parked.values) {
+      parked.ad.dispose();
+    }
+    _parked.clear();
+  }
+
   /// Build a NativeAd ready to load. Caller is responsible for `.load()` then
-  /// `.dispose()`. The [onLoaded] / [onFailed] callbacks fire from the SDK.
+  /// `.dispose()` (or [park]). The [onLoaded] / [onFailed] callbacks fire
+  /// from the SDK.
   NativeAd buildAd({
     required VoidCallback onLoaded,
     required void Function(LoadAdError) onFailed,
